@@ -338,7 +338,7 @@ function normalize(o){
 }
 
 /* ---------- Durum ---------- */
-var items=(function(){var a=store.get(KEY_ITEMS,[]);return Array.isArray(a)?a.map(normalize).filter(Boolean):[]})();
+var items=[];
 var settings=Object.assign({theme:'auto',accent:'blue',font:'system',size:100},store.get(KEY_SET,{}));
 var open=new Set(['home-aylik','mo-'+new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,7),'home-ozet','stats-alis','stats-satis','oz-genel','oz-app','st-gorunum']);
 var F={
@@ -349,7 +349,80 @@ var F={
 var cur={tab:'home',refresh:null};
 var view=$('#view');
 
-function saveItems(){if(!store.set(KEY_ITEMS,items))toast('Kayıt cihaza yazılamadı. Tarayıcı depolaması kapalı olabilir.')}
+/* Kayıtlar IndexedDB'de tutulur (localStorage ~5 MB ile sınırlıydı, fotoğraflı kayıtlar o sınıra takılıyordu) */
+var DB_NAME='asTakipDB',DB_STORE='items',idb=null,sigs={},saving=Promise.resolve();
+function openDB(){
+  return new Promise(function(res,rej){
+    if(!window.indexedDB)return rej(new Error('idb yok'));
+    var r;try{r=indexedDB.open(DB_NAME,1)}catch(e){return rej(e)}
+    r.onupgradeneeded=function(){r.result.createObjectStore(DB_STORE,{keyPath:'id'})};
+    r.onsuccess=function(){res(r.result)};
+    r.onerror=function(){rej(r.error)};
+    r.onblocked=function(){rej(new Error('blocked'))};
+  });
+}
+function idbAll(){
+  return new Promise(function(res,rej){
+    var q=idb.transaction(DB_STORE,'readonly').objectStore(DB_STORE).getAll();
+    q.onsuccess=function(){res(q.result||[])};q.onerror=function(){rej(q.error)};
+  });
+}
+function sig(i){var ph=i.photo||'';return JSON.stringify(Object.assign({},i,{photo:ph.length+':'+ph.slice(-24)}))}
+function idbSync(list){
+  return new Promise(function(res,rej){
+    var tx=idb.transaction(DB_STORE,'readwrite'),st=tx.objectStore(DB_STORE),keep={},ns={};
+    list.forEach(function(i){keep[i.id]=1;var g=sig(i);ns[i.id]=g;if(sigs[i.id]!==g)st.put(i)});
+    Object.keys(sigs).forEach(function(id){if(!keep[id])st['delete'](id)});
+    tx.oncomplete=function(){sigs=ns;res()};
+    tx.onerror=tx.onabort=function(){rej(tx.error||new Error('tx'))};
+  });
+}
+function saveItems(){
+  var snap=items.slice();
+  saving=saving.then(function(){
+    if(idb)return idbSync(snap);
+    if(!store.set(KEY_ITEMS,snap))throw new Error('depolama dolu');
+  }).catch(function(e){
+    toast('Kayıt cihaza yazılamadı! Hemen JSON yedeği alın.');
+    if(window.console)console.error(e);
+  });
+  return saving;
+}
+function storageInfo(){
+  if(!(navigator.storage&&navigator.storage.estimate))return;
+  navigator.storage.estimate().then(function(e){
+    var el=$('#stInfo');if(!el||e.usage==null)return;
+    var mb=function(n){return n>=1073741824?(n/1073741824).toFixed(1)+' GB':(n/1048576).toFixed(1)+' MB'};
+    el.textContent=' Depolama: '+mb(e.usage)+' kullanılıyor'+(e.quota?' (sınır yaklaşık '+mb(e.quota)+')':'')+'.';
+  }).catch(function(){});
+}
+async function boot(){
+  var migrating=false,rows=[];
+  try{
+    idb=await openDB();
+    rows=await idbAll();
+    var raw=rows;
+    if(!rows.length){
+      var old=store.get(KEY_ITEMS,null);
+      if(Array.isArray(old)&&old.length){raw=old;migrating=true}
+    }
+    var list=raw.map(normalize).filter(Boolean);
+    sigs={};rows.forEach(function(r){sigs[r.id]=sig(r)});
+    if(migrating){
+      items=list;
+      await idbSync(items);
+      try{localStorage.removeItem(KEY_ITEMS)}catch(e){}
+      toast('Kayıtlarınız yeni depolamaya taşındı');
+    }else items=list;
+    if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(function(){});
+  }catch(e){
+    idb=null;
+    var a=store.get(KEY_ITEMS,[]);
+    items=Array.isArray(a)?a.map(normalize).filter(Boolean):[];
+    if(window.console)console.error(e);
+  }
+  route();
+}
 function saveSettings(){store.set(KEY_SET,settings)}
 
 /* ---------- Tema ---------- */
@@ -703,11 +776,12 @@ function viewAyar(){
     '<button class="btn block" data-a="imp-json">JSON dosyasından içe aktar</button>'+
     '<button class="btn block" data-a="exp-xlsx">Excel (.xlsx) olarak dışa aktar</button>'+
     '<button class="btn block danger" data-a="wipe">Tüm verileri sil</button></div>'+
-    '<p class="muted" style="font-size:.82rem;margin:.8rem 0 0">Veriler yalnızca bu cihazın tarayıcısında saklanır. Düzenli olarak JSON yedeği almanız önerilir. Şu an '+items.length+' kayıt var.</p>';
-  var h='<div class="about"><b>Alış Satış Takip</b><br>Oluşturan: <b>HAKAN KORKMAZ</b><br>Copyright © 2026 · Sürüm 1.4</div>';
+    '<p class="muted" style="font-size:.82rem;margin:.8rem 0 0">Veriler yalnızca bu cihazın tarayıcısında saklanır. Düzenli olarak JSON yedeği almanız önerilir. Şu an '+items.length+' kayıt var.<span id="stInfo"></span></p>';
+  var h='<div class="about"><b>Alış Satış Takip</b><br>Oluşturan: <b>HAKAN KORKMAZ</b><br>Copyright © 2026 · Sürüm 1.5</div>';
   view.innerHTML=acc('st-gorunum',sec('Görünüm'),g)+acc('st-veri',sec('Veri yönetimi'),d)+acc('st-hakkinda',sec('Hakkında'),h);
   view.style.cssText='';
   cur.refresh=null;
+  storageInfo();
 }
 
 /* ---------- Formlar ---------- */
@@ -977,7 +1051,7 @@ $('#file').addEventListener('change',function(){var f=this.files[0];this.value='
 
 /* ---------- Başlat ---------- */
 applyTheme();
-route();
+boot();
 if('serviceWorker' in navigator&&/^https?:$/.test(location.protocol)){window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js').catch(function(){})})}
 })();
 </script>
